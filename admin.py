@@ -20,6 +20,9 @@ from models import (
     Task,
     User,
     UserOAuthProfile,
+    Wishlist,
+    WishlistItem,
+    WishlistReport,
     db,
 )
 
@@ -91,6 +94,11 @@ class AdminModelView(AdminOnlyMixin, ModelView):
     pass
 
 
+class WishlistAdminView(AdminModelView):
+    # Only a hash, but there's no reason to show or let anyone edit it
+    column_exclude_list = form_excluded_columns = ("edit_token_hash", "created_ip_hash")
+
+
 def register(app):
     admin = Admin(app, index_view=MyAdminIndexView())
     admin.add_view(AdminModelView(User, db.session))
@@ -104,3 +112,6 @@ def register(app):
     admin.add_view(AdminModelView(Message, db.session))
     admin.add_view(AdminModelView(UserOAuthProfile, db.session))
     admin.add_view(AdminModelView(Issue, db.session))
+    admin.add_view(WishlistAdminView(Wishlist, db.session))
+    admin.add_view(AdminModelView(WishlistItem, db.session))
+    admin.add_view(AdminModelView(WishlistReport, db.session))

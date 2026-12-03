@@ -122,6 +122,13 @@ def register_commands(app, db):
 
         click.echo(", ".join(f"{name} {count}" for name, count in counts.items()))
 
+    @app.cli.command("purge-wishlists")
+    def purge_wishlists():
+        """Delete expired anonymous wishlists and deleted ones past their 7-day grace period."""
+        from api.wishlists import purge_stale_wishlists
+
+        click.echo(f"Purged {purge_stale_wishlists()} wishlists")
+
     @app.cli.command("seed")
     def seed_database():
         """Seed the database with fake data (non-production only)."""

@@ -393,6 +393,161 @@ class Issue(dbMixin, db.Model):
     __repr__ = __str__
 
 
+class Wishlist(dbMixin, db.Model):
+    """
+    A list of gift ideas. Either owned by a user, or anonymous and controlled by whoever
+    holds its edit token (only the token's SHA-256 is stored). Anonymous lists expire
+    30 days after their last edit and can still be claimed for 7 days after that.
+    """
+
+    __tablename__ = "wishlists"
+
+    # Who can open the list by its slug. Separately, an owner can show a list to their
+    # Secret Santa in chosen groups (WishlistGroupShare), whatever its visibility
+    VISIBILITIES = ("private", "link")
+
+    id = db.Column(db.Integer, primary_key=True)
+    slug = db.Column(db.String(16), unique=True, nullable=False)
+    owner_user_id = db.Column(
+        db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    owner = db.relationship("User")
+    # Unique so the private edit link (which carries the token) finds exactly one list
+    edit_token_hash = db.Column(db.String(64), nullable=True, unique=True)
+    title = db.Column(db.String(80), nullable=False)
+    visibility = db.Column(
+        db.String(10), nullable=False, default="link", server_default="link"
+    )
+    expires_at = db.Column(db.DateTime, nullable=True, index=True)
+    deleted_at = db.Column(db.DateTime, nullable=True)
+    created_ip_hash = db.Column(db.String(64), nullable=True)
+    created_at = db.Column(db.DateTime, default=func.current_timestamp(), nullable=False)
+    updated_at = db.Column(
+        db.DateTime,
+        default=func.current_timestamp(),
+        onupdate=func.current_timestamp(),
+        nullable=False,
+    )
+    items = db.relationship(
+        "WishlistItem",
+        backref="wishlist",
+        order_by="WishlistItem.position",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    santa_shares = db.relationship(
+        "WishlistGroupShare",
+        backref="wishlist",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+    __table_args__ = (
+        db.CheckConstraint(
+            "visibility IN ('private', 'link')", name="ck_wishlists_visibility"
+        ),
+        db.CheckConstraint(
+            "owner_user_id IS NOT NULL OR edit_token_hash IS NOT NULL",
+            name="ck_wishlists_has_owner",
+        ),
+    )
+
+    def __str__(self):
+        return f"{self.title} ({self.slug})"
+
+    __repr__ = __str__
+
+
+class WishlistItem(dbMixin, db.Model):
+    __tablename__ = "wishlist_items"
+
+    UNFURL_STATUSES = ("ok", "partial", "blocked")
+
+    id = db.Column(db.Integer, primary_key=True)
+    wishlist_id = db.Column(
+        db.Integer,
+        db.ForeignKey("wishlists.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    url = db.Column(db.Text, nullable=False)
+    normalized_url = db.Column(db.Text, nullable=False)
+    title = db.Column(db.String(120), nullable=False)
+    note = db.Column(db.String(500), nullable=True)
+    image_url = db.Column(db.Text, nullable=True)
+    # In the currency's minor unit (cents for USD, whole yen for JPY)
+    price_cents = db.Column(db.Integer, nullable=True)
+    currency = db.Column(db.String(3), nullable=True)
+    site_name = db.Column(db.String(80), nullable=True)
+    favicon_url = db.Column(db.Text, nullable=True)
+    # Name of a built-in illustration drawn by the frontend, e.g. "headphones", shown when
+    # there's no image_url. Not checked against a list: unknown names get a default drawing
+    artwork = db.Column(db.String(32), nullable=True)
+    position = db.Column(db.Integer, nullable=False, default=0)
+    unfurl_status = db.Column(db.String(10), nullable=False, default="ok")
+    created_at = db.Column(db.DateTime, default=func.current_timestamp(), nullable=False)
+    updated_at = db.Column(
+        db.DateTime,
+        default=func.current_timestamp(),
+        onupdate=func.current_timestamp(),
+        nullable=False,
+    )
+
+    def __str__(self):
+        return self.title
+
+    __repr__ = __str__
+
+
+class WishlistGroupShare(db.Model):
+    """
+    Show this wishlist to the owner's Secret Santa in this group: whoever has the owner
+    as their santee in the group's latest draw, while both are still members. Worked out
+    on each read, so a redraw hands the list to the new santa automatically.
+    """
+
+    __tablename__ = "wishlist_group_shares"
+
+    wishlist_id = db.Column(
+        db.Integer, db.ForeignKey("wishlists.id", ondelete="CASCADE"), primary_key=True
+    )
+    group_id = db.Column(
+        db.Integer, db.ForeignKey("groups.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    group = db.relationship("Group")
+    created_at = db.Column(db.DateTime, default=func.current_timestamp(), nullable=False)
+
+
+class WishlistReport(dbMixin, db.Model):
+    """Someone flagged a public wishlist (spam, scams, abuse). Reviewed in /admin."""
+
+    __tablename__ = "wishlist_reports"
+
+    REASONS = ("spam", "scam", "offensive", "other")
+
+    id = db.Column(db.Integer, primary_key=True)
+    wishlist_id = db.Column(
+        db.Integer,
+        db.ForeignKey("wishlists.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    wishlist = db.relationship("Wishlist")
+    reason = db.Column(db.String(20), nullable=False)
+    details = db.Column(db.String(1000), nullable=True)
+    reporter_user_id = db.Column(
+        db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reporter_ip_hash = db.Column(db.String(64), nullable=True)
+    resolved = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    created_at = db.Column(db.DateTime, default=func.current_timestamp(), nullable=False)
+
+    def __str__(self):
+        return f"{self.reason}: wishlist #{self.wishlist_id}"
+
+    __repr__ = __str__
+
+
 ###########################################################
 #              MATERIALIZED VIEWS                         #
 ###########################################################

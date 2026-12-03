@@ -19,6 +19,7 @@ from api.utils import (
     serialize_budget,
 )
 from models import Group, User, all_latest_pairs_view, db
+from api.wishlists import lists_for_santa, santa_group_ids
 
 
 @api_bp.route("/santa", methods=["GET"])
@@ -131,6 +132,15 @@ def api_get_santas_and_santees():
                     "group_name": pair.group_name,
                     "channel_id": str(pair.channel_id),
                     "budget": serialize_budget(group) if group else None,
+                    # Lists the santee chose to show their santa in this group
+                    "wishlists": (
+                        lists_for_santa(
+                            santee_user.id,
+                            santa_group_ids(user.id, santee_user.id) & {group.id},
+                        )
+                        if santee_user and group
+                        else []
+                    ),
                     "santee": {
                         "username": pair.receiver_username,
                         "first_name": santee_user.first_name if santee_user else None,
