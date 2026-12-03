@@ -6,6 +6,21 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Wishlists.** Lists of gift ideas that work without an account (`api/wishlists.py`)
+  - Anonymous lists are owned by an edit token (sent as `X-Wishlist-Token`; only its SHA-256 is stored), hold up to 10 items and expire 30 days after the last edit. Expired lists stay claimable for 7 more days
+  - Signed-in users own up to 20 lists of 50 items each; `POST /api/wishlists/<slug>/claim` (Bearer + edit token) moves an anonymous list to the account and keeps its slug
+  - Visibility is `private` or `link` (default). Separately, owners choose which of their groups' Secret Santa can see each list (`PUT /api/wishlists/<slug>/santa-groups`), even a private one: the santa is whoever drew them in that group's latest draw, worked out on every read, so redraws and members leaving take effect at once and nobody sees it before the draw. The owner is never told who their santa is
+  - Santas find those lists on their santee's entry in `GET /api/santa` and at `GET /api/users/<username>/wishlists`, each with the group's budget
+  - Pasted links are unfurled server-side (`lib/unfurl.py`): Open Graph, Twitter cards, JSON-LD `Product`/`Offer`/`AggregateOffer` and `itemprop` prices, with a title guessed from the URL when a shop blocks us. Results are cached in Redis for 6 hours
+  - `lib/safe_http.py` fetches user-supplied URLs only from public addresses, checking the resolved IP when each connection opens (so every redirect and DNS rebinding are covered), with at most 3 redirects, 5 seconds, ports 80/443 and a size cap
+  - Item images and favicons are served through the signed `GET /api/img` proxy (raster images only, no SVG, 5 MB cap)
+  - Cloudflare Turnstile on anonymous creation (`TURNSTILE_SECRET_KEY`; required when `ENV=production`) and per-IP rate limits in Redis: 5 creations, 30 unfurls, 120 item writes and 10 reports per hour
+  - Private edit links: anonymous owners can open their list on any device with the edit token (`GET /api/wishlists/by-edit-token`) and replace it if it leaks (`POST /api/wishlists/<slug>/edit-token`); the public slug is separate and never reveals it
+  - Items can name a built-in frontend illustration in `artwork` (e.g. `headphones`), shown when there's no image; any `^[a-z0-9-]{1,32}$` name is accepted
+  - `POST /api/wishlists/<slug>/report` stores reports for review in `/admin`
+  - `flask purge-wishlists` deletes lists that were deleted or expired more than 7 days ago; run it daily
+  - Error responses can now carry a machine-readable `error.code`, e.g. `anon_item_limit`, `item_limit`, `list_limit`, `list_expired`, `rate_limited`
+
 - **Group budgets.** Admins can set a spending limit per gift when creating a group or later with the new admin-only `PATCH /api/groups/<id>`; `{"budget": null}` removes it
   - Stored as `groups.budget_cents` (minor units, nullable) and `groups.budget_currency` (USD by default; CAD, GBP, EUR, INR and AUD also allowed)
   - Returned as `"budget": {"amount_cents", "currency"}` or `null` on the group list, group detail, group creation and on each santa and santee in `/api/santa`

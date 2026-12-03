@@ -20,7 +20,7 @@ def api_response(data, status_code=200):
     return jsonify(response), status_code
 
 
-def api_error(message, status_code=400, errors=None):
+def api_error(message, status_code=400, errors=None, code=None):
     """
     Create a standardized error API response.
 
@@ -28,11 +28,15 @@ def api_error(message, status_code=400, errors=None):
         message: Error message
         status_code: HTTP status code (default 400)
         errors: Optional dict of field-specific errors
+        code: Optional machine-readable error code, e.g. "item_limit"
 
     Returns:
         Flask response tuple (response, status_code)
     """
     response = {"success": False, "error": {"message": message}}
+
+    if code:
+        response["error"]["code"] = code
 
     if errors:
         response["error"]["details"] = errors

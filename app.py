@@ -95,6 +95,7 @@ swagger_template = {
         {"name": "Invites", "description": "Invite management endpoints"},
         {"name": "Issues", "description": "Issue reporting endpoints"},
         {"name": "Geo", "description": "Address autocomplete endpoints"},
+        {"name": "Wishlists", "description": "Wishlists, link previews and item images"},
     ],
 }
 

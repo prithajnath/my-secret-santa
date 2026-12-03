@@ -30,6 +30,8 @@ services:
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
       - GEOAPIFY_API_KEY=${GEOAPIFY_API_KEY}
+      - TURNSTILE_SECRET_KEY=${TURNSTILE_SECRET_KEY}
+      - API_PUBLIC_URL=${API_PUBLIC_URL:-https://api.mysecretsanta.io}
       - SENTRY_API_KEY=${SENTRY_API_KEY}
       - PYTHONPATH=.
     entrypoint: "./entrypoint.sh"
