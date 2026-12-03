@@ -23,7 +23,7 @@ import requests
 from flasgger import swag_from
 from flask import Response, current_app, request
 from flask_jwt_extended import get_jwt_identity, jwt_required, verify_jwt_in_request
-from sqlalchemy import func
+from sqlalchemy import and_, delete, distinct, func, or_, select
 
 from api import api_bp
 from api.utils import api_error, api_response, serialize_budget
@@ -40,6 +40,13 @@ from models import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Core tables, for queries that only need ids, counts or a slug
+wishlists_table = Wishlist.__table__
+items_table = WishlistItem.__table__
+pairs_table = Pair.__table__
+memberships_table = GroupsAndUsersAssociation.__table__
+users_table = User.__table__
 
 ANON_MAX_ITEMS = 10
 USER_MAX_ITEMS = 50
@@ -156,7 +163,9 @@ def find_list(slug):
     """A list that hasn't been deleted or purged, including expired ones in their grace period."""
     if not SLUG_RE.match(slug or ""):
         return None
-    wishlist = Wishlist.query.filter_by(slug=slug, deleted_at=None).first()
+    wishlist = db.session.scalars(
+        select(Wishlist).where(Wishlist.slug == slug, Wishlist.deleted_at.is_(None))
+    ).first()
     if wishlist and wishlist.expires_at and wishlist.expires_at + GRACE_PERIOD <= utcnow():
         return None
     return wishlist
@@ -164,9 +173,32 @@ def find_list(slug):
 
 def lock(wishlist):
     """Lock the list's row until commit so concurrent writes can't overshoot a limit."""
-    return (
-        Wishlist.query.filter_by(id=wishlist.id).with_for_update().populate_existing().one()
-    )
+    return db.session.scalars(
+        select(Wishlist)
+        .where(Wishlist.id == wishlist.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one()
+
+
+def lock_user_and_count_lists(user_id):
+    """
+    Lock the user's row until commit, so two concurrent creates or claims can't both
+    pass the list cap, and return how many live lists they own. None if no such user.
+    """
+    locked = db.session.execute(
+        select(users_table.c.id).where(users_table.c.id == user_id).with_for_update()
+    ).scalar()
+    if locked is None:
+        return None
+    return db.session.execute(
+        select(func.count())
+        .select_from(wishlists_table)
+        .where(
+            wishlists_table.c.owner_user_id == user_id,
+            wishlists_table.c.deleted_at.is_(None),
+        )
+    ).scalar_one()
 
 
 def touch(wishlist):
@@ -460,11 +492,9 @@ def api_create_wishlist():
     )
     edit_token = None
     if user_id is not None:
-        # Lock the user's row so two concurrent creates can't both pass the count
-        user = db.session.query(User).filter_by(id=user_id).with_for_update().first()
-        if user is None:
+        count = lock_user_and_count_lists(user_id)
+        if count is None:
             return api_error("User not found", 404)
-        count = Wishlist.query.filter_by(owner_user_id=user_id, deleted_at=None).count()
         if count >= USER_MAX_LISTS:
             db.session.rollback()
             return api_error(
@@ -566,10 +596,13 @@ def api_wishlist_by_edit_token():
     token = request.headers.get(TOKEN_HEADER, "")
     wishlist = None
     if token:
-        candidate = Wishlist.query.filter_by(
-            edit_token_hash=hash_token(token), deleted_at=None
-        ).first()
-        wishlist = candidate and find_list(candidate.slug)
+        slug = db.session.execute(
+            select(wishlists_table.c.slug).where(
+                wishlists_table.c.edit_token_hash == hash_token(token),
+                wishlists_table.c.deleted_at.is_(None),
+            )
+        ).scalar()
+        wishlist = slug and find_list(slug)
     if wishlist is None:
         return api_error("Wishlist not found", 404, code="not_found")
     return api_response(serialize_list(wishlist, manage=True))
@@ -620,10 +653,10 @@ def api_claim_wishlist(slug):
     if not presented_token_matches(wishlist):
         return api_error("The edit token doesn't match", 403, code="invalid_edit_token")
 
-    if db.session.query(User).filter_by(id=user_id).with_for_update().first() is None:
+    count = lock_user_and_count_lists(user_id)
+    if count is None:
         return api_error("User not found", 404)
     wishlist = lock(wishlist)
-    count = Wishlist.query.filter_by(owner_user_id=user_id, deleted_at=None).count()
     if count >= USER_MAX_LISTS:
         db.session.rollback()
         return api_error(
@@ -761,7 +794,11 @@ def _owned_item(slug, item_id):
     wishlist, error = owned_list(slug, write=True)
     if error:
         return None, None, error
-    item = WishlistItem.query.filter_by(id=item_id, wishlist_id=wishlist.id).first()
+    item = db.session.scalars(
+        select(WishlistItem).where(
+            WishlistItem.id == item_id, WishlistItem.wishlist_id == wishlist.id
+        )
+    ).first()
     if item is None:
         return None, None, api_error("Item not found", 404, code="not_found")
     return wishlist, item, None
@@ -863,41 +900,57 @@ def santa_group_ids(santa_id, owner_id):
     Groups where `santa_id` has `owner_id` as their santee in the group's latest draw,
     and both are still members.
     """
+    pairs = pairs_table
     latest = (
-        db.session.query(Pair.group_id, func.max(Pair.timestamp).label("drawn_at"))
-        .group_by(Pair.group_id)
+        select(pairs.c.group_id, func.max(pairs.c.timestamp).label("drawn_at"))
+        .group_by(pairs.c.group_id)
         .subquery()
     )
-    santa_member = db.aliased(GroupsAndUsersAssociation)
-    owner_member = db.aliased(GroupsAndUsersAssociation)
-    rows = (
-        db.session.query(Pair.group_id)
-        .join(latest, db.and_(latest.c.group_id == Pair.group_id, latest.c.drawn_at == Pair.timestamp))
-        .join(santa_member, db.and_(santa_member.group_id == Pair.group_id, santa_member.user_id == santa_id))
-        .join(owner_member, db.and_(owner_member.group_id == Pair.group_id, owner_member.user_id == owner_id))
-        .filter(Pair.giver_id == santa_id, Pair.receiver_id == owner_id)
-        .all()
+    santa_member = memberships_table.alias("santa_member")
+    owner_member = memberships_table.alias("owner_member")
+    query = (
+        select(pairs.c.group_id)
+        .join(
+            latest,
+            and_(latest.c.group_id == pairs.c.group_id, latest.c.drawn_at == pairs.c.timestamp),
+        )
+        .join(
+            santa_member,
+            and_(santa_member.c.group_id == pairs.c.group_id, santa_member.c.user_id == santa_id),
+        )
+        .join(
+            owner_member,
+            and_(owner_member.c.group_id == pairs.c.group_id, owner_member.c.user_id == owner_id),
+        )
+        .where(pairs.c.giver_id == santa_id, pairs.c.receiver_id == owner_id)
     )
-    return {group_id for (group_id,) in rows}
+    return set(db.session.execute(query).scalars())
 
 
 def drawn_group_ids(group_ids):
     if not group_ids:
         return set()
-    rows = db.session.query(Pair.group_id).filter(Pair.group_id.in_(group_ids)).distinct().all()
-    return {group_id for (group_id,) in rows}
+    query = select(distinct(pairs_table.c.group_id)).where(
+        pairs_table.c.group_id.in_(group_ids)
+    )
+    return set(db.session.execute(query).scalars())
+
+
+def member_group_ids(user_id, among=None):
+    """Groups the user belongs to, optionally only those in `among`."""
+    query = select(memberships_table.c.group_id).where(memberships_table.c.user_id == user_id)
+    if among is not None:
+        if not among:
+            return set()
+        query = query.where(memberships_table.c.group_id.in_(among))
+    return set(db.session.execute(query).scalars())
 
 
 def member_shares(wishlist):
     """The list's santa shares in groups its owner still belongs to."""
     if wishlist.owner_user_id is None or not wishlist.santa_shares:
         return []
-    member_of = {
-        group_id
-        for (group_id,) in db.session.query(GroupsAndUsersAssociation.group_id).filter_by(
-            user_id=wishlist.owner_user_id
-        )
-    }
+    member_of = member_group_ids(wishlist.owner_user_id)
     return [share for share in wishlist.santa_shares if share.group_id in member_of]
 
 
@@ -909,11 +962,12 @@ def is_santa_viewer(wishlist, user_id):
 
 
 def owner_lists(owner_id):
-    return (
-        Wishlist.query.filter_by(owner_user_id=owner_id, deleted_at=None)
+    """The owner's live lists, newest edit first."""
+    return db.session.scalars(
+        select(Wishlist)
+        .where(Wishlist.owner_user_id == owner_id, Wishlist.deleted_at.is_(None))
         .order_by(Wishlist.updated_at.desc())
-        .all()
-    )
+    ).all()
 
 
 def _share_group(group):
@@ -960,13 +1014,7 @@ def api_set_santa_groups(slug):
     ):
         return api_error("'group_ids' must be a list of group ids", 400, code="invalid")
     wanted = set(group_ids)
-    member_of = {
-        group_id
-        for (group_id,) in db.session.query(GroupsAndUsersAssociation.group_id).filter(
-            GroupsAndUsersAssociation.user_id == user_id,
-            GroupsAndUsersAssociation.group_id.in_(wanted),
-        )
-    } if wanted else set()
+    member_of = member_group_ids(user_id, among=wanted)
     if wanted - member_of:
         return api_error(
             "You can only share with groups you're in",
@@ -989,13 +1037,12 @@ def api_set_santa_groups(slug):
 def _item_counts(wishlist_ids):
     if not wishlist_ids:
         return {}
-    rows = (
-        db.session.query(WishlistItem.wishlist_id, func.count(WishlistItem.id))
-        .filter(WishlistItem.wishlist_id.in_(wishlist_ids))
-        .group_by(WishlistItem.wishlist_id)
-        .all()
+    query = (
+        select(items_table.c.wishlist_id, func.count(items_table.c.id))
+        .where(items_table.c.wishlist_id.in_(wishlist_ids))
+        .group_by(items_table.c.wishlist_id)
     )
-    return dict(rows)
+    return dict(db.session.execute(query).all())
 
 
 @api_bp.route("/users/me/wishlists", methods=["GET"])
@@ -1006,11 +1053,7 @@ def _item_counts(wishlist_ids):
 )
 def api_my_wishlists():
     user_id = int(get_jwt_identity())
-    lists = (
-        Wishlist.query.filter_by(owner_user_id=user_id, deleted_at=None)
-        .order_by(Wishlist.updated_at.desc())
-        .all()
-    )
+    lists = owner_lists(user_id)
     counts = _item_counts([w.id for w in lists])
     return api_response(
         [
@@ -1033,19 +1076,21 @@ def api_my_wishlists():
 )
 def api_user_wishlists(username):
     user_id = int(get_jwt_identity())
-    target = User.query.filter_by(username=username).first()
-    if target is None:
+    target_id = db.session.execute(
+        select(users_table.c.id).where(users_table.c.username == username)
+    ).scalar()
+    if target_id is None:
         return api_error("User not found", 404, code="not_found")
-    if target.id == user_id:
+    if target_id == user_id:
         lists = [w for w in owner_lists(user_id) if member_shares(w)]
         return api_response(
             [{**serialize_list(w), "groups": [_share_group(s.group) for s in member_shares(w)]} for w in lists]
         )
 
-    groups = santa_group_ids(user_id, target.id)
+    groups = santa_group_ids(user_id, target_id)
     if not groups:
         return api_error("User not found", 404, code="not_found")
-    return api_response(lists_for_santa(target.id, groups))
+    return api_response(lists_for_santa(target_id, groups))
 
 
 # --- Image proxy ----------------------------------------------------------------------
@@ -1097,12 +1142,15 @@ def purge_stale_wishlists(now=None):
     claim window (expiry + GRACE_PERIOD) has passed. Returns how many were removed.
     """
     cutoff = (now or utcnow()) - GRACE_PERIOD
-    stale = Wishlist.query.filter(
-        db.or_(
-            Wishlist.deleted_at <= cutoff,
-            db.and_(Wishlist.owner_user_id.is_(None), Wishlist.expires_at <= cutoff),
+    w = wishlists_table
+    # Items, shares and reports go with them (ON DELETE CASCADE)
+    result = db.session.execute(
+        delete(w).where(
+            or_(
+                w.c.deleted_at <= cutoff,
+                and_(w.c.owner_user_id.is_(None), w.c.expires_at <= cutoff),
+            )
         )
     )
-    count = stale.delete(synchronize_session=False)
     db.session.commit()
-    return count
+    return result.rowcount
