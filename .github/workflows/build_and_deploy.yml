@@ -38,6 +38,7 @@ jobs:
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       GEOAPIFY_API_KEY: ${{ secrets.GEOAPIFY_API_KEY }}
       SENTRY_API_KEY: ${{ secrets.SENTRY_API_KEY }}
+      TURNSTILE_SECRET_KEY: ${{ secrets.TURNSTILE_SECRET_KEY }}
     needs: build_container_image
     runs-on: [digitalocean]
     steps:
